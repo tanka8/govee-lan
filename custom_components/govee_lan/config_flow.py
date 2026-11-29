@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import errno
+import logging
 import re
 from typing import Any
 
@@ -14,6 +16,7 @@ from .core.hub import probe
 from .core.protocol import is_private_ipv4
 
 MAX_LAMPS = 32
+_LOGGER = logging.getLogger(__name__)
 
 
 def parse_hosts(text: str) -> list[str]:
@@ -26,7 +29,7 @@ class GoveeLanConfigFlow(ConfigFlow, domain=DOMAIN):
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         errors: dict[str, str] = {}
-        placeholders = {"missing": ""}
+        placeholders = {"missing": "", "error": ""}
         text = ""
         if user_input is not None:
             text = user_input[CONF_HOSTS]
@@ -36,8 +39,13 @@ class GoveeLanConfigFlow(ConfigFlow, domain=DOMAIN):
             else:
                 try:
                     found = await probe(hosts)
-                except OSError:
-                    errors["base"] = "port_in_use"
+                except OSError as err:
+                    _LOGGER.warning("Govee LAN could not scan the lamps: %r", err)
+                    if err.errno == errno.EADDRINUSE:
+                        errors["base"] = "port_in_use"
+                    else:
+                        errors["base"] = "cannot_scan"
+                        placeholders["error"] = str(err)
                 else:
                     missing = [h for h in hosts if h not in found]
                     if not found:

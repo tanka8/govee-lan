@@ -13,7 +13,8 @@
       "invalid_host": "Use up to 32 private IPv4 addresses (10.x, 172.16-31.x or 192.168.x), separated by commas.",
       "port_in_use": "UDP port 4002 on Home Assistant is already in use, possibly by the built-in Govee lights local integration. Remove that integration and try again.",
       "no_lamps": "No lamp answered. Check that LAN Control is on and that UDP replies to port 4002 can reach Home Assistant.",
-      "not_found": "These addresses did not answer: {missing}"
+      "not_found": "These addresses did not answer: {missing}",
+      "cannot_scan": "Could not scan the lamps: {error}"
     },
     "abort": {
       "single_instance_allowed": "Govee LAN is already set up."
