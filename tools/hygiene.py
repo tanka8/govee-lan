@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 PATTERNS = {
-    "home-network address": re.compile(r"\b192\.168\.\d{1,3}\.\d{1,3}\b"),
+    "home-network address": re.compile(r"\b192\.168\.(?!0\.0/16)\d{1,3}\.\d{1,3}\b"),  # the RFC 1918 range itself is fine
     "Govee device id": re.compile(r"(?<![0-9A-Fa-f]:)\b(?!00:11:22:33)(?:[0-9A-Fa-f]{2}:){7}[0-9A-Fa-f]{2}\b"),
     "MAC address": re.compile(r"(?<![0-9A-Fa-f]:)\b(?!00:11:22)(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b(?!:[0-9A-Fa-f])"),
     "UUID-shaped key": re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I),

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections.abc import Iterable
 
 from . import protocol
@@ -12,6 +13,16 @@ from .lamp import Lamp, TaskFactory, Timing
 _LOGGER = logging.getLogger(__name__)
 
 RESCAN_INTERVAL = 600.0
+RESCAN_FIRST = 5.0  # after start, so the first scan doesn't land next to the first devStatus
+
+_DEVICE_ID = re.compile(r"^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5,7}$")
+_SKU = re.compile(r"^[A-Za-z0-9]{3,10}$")
+
+
+def valid_scan(data: dict) -> bool:
+    """A scan reply we are willing to store: a Govee-style device id and a short model code."""
+    device, sku = data.get("device"), data.get("sku")
+    return isinstance(device, str) and isinstance(sku, str) and bool(_DEVICE_ID.match(device)) and bool(_SKU.match(sku))
 
 
 class Hub:
@@ -48,10 +59,11 @@ class Hub:
             return
         if cmd == "devStatus":
             lamp.handle_status(data)
-        elif cmd == "scan":
+        elif cmd == "scan" and valid_scan(data):
             lamp.handle_scan(data)
 
     async def _rescan_loop(self) -> None:
+        await asyncio.sleep(RESCAN_FIRST)
         while True:
             for ip in list(self.lamps):
                 try:
@@ -71,8 +83,8 @@ async def probe(hosts: Iterable[str], timeout: float = 2.0) -> dict[str, dict]:
     done = asyncio.Event()
 
     def handler(ip: str, cmd: str, data: dict) -> None:
-        if cmd == "scan" and isinstance(data.get("device"), str) and isinstance(data.get("sku"), str):
-            found[ip] = data
+        if cmd == "scan" and valid_scan(data):
+            found[ip] = {"device": data["device"], "sku": data["sku"]}
             if len(found) == len(hosts):
                 done.set()
 

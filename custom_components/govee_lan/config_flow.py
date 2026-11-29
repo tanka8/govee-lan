@@ -13,6 +13,8 @@ from .const import CONF_HOSTS, CONF_LAMPS, DOMAIN
 from .core.hub import probe
 from .core.protocol import is_private_ipv4
 
+MAX_LAMPS = 32
+
 
 def parse_hosts(text: str) -> list[str]:
     hosts = [h for h in re.split(r"[\s,;]+", text.strip()) if h]
@@ -29,7 +31,7 @@ class GoveeLanConfigFlow(ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             text = user_input[CONF_HOSTS]
             hosts = parse_hosts(text)
-            if not hosts or not all(is_private_ipv4(h) for h in hosts):
+            if not hosts or len(hosts) > MAX_LAMPS or not all(is_private_ipv4(h) for h in hosts):
                 errors["base"] = "invalid_host"
             else:
                 try:

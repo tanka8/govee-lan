@@ -44,11 +44,13 @@ class LampState:
     @classmethod
     def from_status(cls, data: dict) -> LampState | None:
         """Parse a devStatus reply; None if it is not one."""
+        c = data.get("color") or {}
+        if not isinstance(c, dict):
+            return None
         try:
             on = int(data["onOff"]) == 1
             level = max(1, min(100, int(data.get("brightness", 1))))
             k = int(data.get("colorTemInKelvin") or 0)
-            c = data.get("color") or {}
             rgb = tuple(max(0, min(255, int(c.get(ch, 0)))) for ch in ("r", "g", "b"))
         except (KeyError, TypeError, ValueError):
             return None
@@ -88,6 +90,7 @@ class Timing:
     reply_timeout: float = 2.0
     stale_window: float = 1.0  # after a timeout, a late reply in this window is discarded
     misses_unavailable: int = 3
+    sync_retry: float = 2.0  # poll this often until the first reply, not every poll_interval
 
 
 @dataclass
@@ -163,7 +166,7 @@ class Lamp:
     # ---- commands ----
 
     def turn_on(self, brightness: int | None = None, rgb: RGB | None = None, kelvin: int | None = None) -> None:
-        base = self.state or LampState(False, 100, (255, 255, 255), None)
+        base = self.state or LampState(False, 100, None, None)  # before the first reply: no colour to impose
         new = replace(base, on=True)
         if brightness is not None:
             new = replace(new, brightness=max(1, min(100, int(brightness))))
@@ -175,7 +178,7 @@ class Lamp:
         self._command(new)
 
     def turn_off(self) -> None:
-        base = self.state or LampState(False, 100, (255, 255, 255), None)
+        base = self.state or LampState(False, 100, None, None)
         self._command(replace(base, on=False))
 
     def _command(self, new: LampState) -> None:
@@ -184,6 +187,10 @@ class Lamp:
         self._last_command = time.monotonic()
         self._cancel_verify()
         changed = new != self.state
+        if not changed:
+            # Asked again for what we think it already is: the lamp may have been changed since the
+            # last poll, so send every attribute rather than the (empty) difference.
+            self._sent = _Sent()
         self.state = new
         if changed:
             self._notify()
@@ -265,7 +272,8 @@ class Lamp:
         if not self._resent:
             _LOGGER.debug("%s did not reach %s (reported %s); resending", self.ip, self.state, got)
             self._resent = True
-            self._sent = _Sent()  # unknown: send every attribute again
+            # Resend only what the lamp has wrong; with no reply, everything.
+            self._sent = _Sent(got.on, got.brightness, got.colour) if got is not None else _Sent()
             self._wake.set()
             return
         if got is not None:
@@ -312,7 +320,8 @@ class Lamp:
         # A reply with no waiter (late, or unsolicited) is not trusted for state.
 
     def handle_scan(self, data: dict) -> None:
-        self.info = {k: v for k, v in data.items() if k in ("sku", "bleVersionHard", "bleVersionSoft", "wifiVersionHard", "wifiVersionSoft")}
+        keys = ("sku", "bleVersionHard", "bleVersionSoft", "wifiVersionHard", "wifiVersionSoft")
+        self.info = {k: v for k, v in data.items() if k in keys and isinstance(v, str) and len(v) <= 32}
         device = data.get("device")
         if device and device != self.device_id:
             _LOGGER.warning("%s now answers as device %s, configured as %s", self.ip, device, self.device_id)
@@ -332,7 +341,9 @@ class Lamp:
         first = True
         while True:
             if not first:
-                await asyncio.sleep(self.timing.poll_interval)
+                # Until the first reply, retry quickly: a lost first query would otherwise leave
+                # the lamp unavailable for a whole poll interval after a restart.
+                await asyncio.sleep(self.timing.sync_retry if self.state is None else self.timing.poll_interval)
             first = False
             if self._busy():
                 continue

@@ -99,12 +99,23 @@ def parse(datagram: bytes) -> tuple[str, dict] | None:
     return cmd, data
 
 
+_LAN_RANGES = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+
+
 def is_private_ipv4(host: str) -> bool:
+    """True only for a host address in an RFC 1918 range.
+
+    `ipaddress.is_private` also accepts 0.0.0.0, 255.255.255.255 and documentation ranges,
+    none of which can be a lamp.
+    """
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
         return False
-    return ip.version == 4 and ip.is_private and not ip.is_loopback and not ip.is_link_local
+    if ip.version != 4 or not any(ip in net for net in _LAN_RANGES):
+        return False
+    last = int(ip) & 0xFF
+    return last not in (0, 255)  # network or broadcast address on the usual /24
 
 
 Handler = Callable[[str, str, dict], None]  # (source ip, cmd, data)

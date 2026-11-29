@@ -52,8 +52,22 @@ def test_parse_rejects_bad_input():
 def test_private_ipv4_only():
     assert protocol.is_private_ipv4("10.0.0.5")
     assert protocol.is_private_ipv4("172.16.4.2")
-    for bad in ("8.8.8.8", "127.0.0.1", "169.254.1.1", "fe80::1", "lamp.local", ""):
-        assert not protocol.is_private_ipv4(bad)
+    assert protocol.is_private_ipv4("172.31.255.254")
+    bad = ("8.8.8.8", "127.0.0.1", "169.254.1.1", "fe80::1", "lamp.local", "", "0.0.0.0", "255.255.255.255",
+           "192.0.2.1", "198.18.0.1", "100.64.1.1", "224.0.0.1", "240.0.0.1", "10.0.0.0", "10.0.0.255", "172.32.0.1")
+    for host in bad:
+        assert not protocol.is_private_ipv4(host), host
+
+
+def test_scan_replies_are_validated():
+    from core.hub import valid_scan
+
+    assert valid_scan({"device": "00:11:22:33:44:55:66:77", "sku": "H6022"})
+    assert valid_scan({"device": "00:11:22:33:44:55", "sku": "R1630"})
+    assert not valid_scan({"device": "00:11:22:33:44:55:66:77", "sku": "H6022; rm -rf"})
+    assert not valid_scan({"device": "x" * 30, "sku": "H6022"})
+    assert not valid_scan({"device": 7, "sku": "H6022"})
+    assert not valid_scan({"sku": "H6022"})
 
 
 def test_transport_drops_datagrams_from_unknown_addresses():
