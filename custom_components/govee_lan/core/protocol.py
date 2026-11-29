@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import errno
 import ipaddress
 import json
 import logging
@@ -131,16 +132,31 @@ class Transport(asyncio.DatagramProtocol):
         self._handler = handler
         self.allowed: set[str] = set(allowed)
         self._transport: asyncio.DatagramTransport | None = None
+        self._closed = asyncio.Event()
 
     @classmethod
-    async def open(cls, handler: Handler, allowed: Iterable[str] = (), port: int = LISTEN_PORT) -> Transport:
+    async def open(
+        cls, handler: Handler, allowed: Iterable[str] = (), port: int = LISTEN_PORT, wait_for_port: float = 3.0
+    ) -> Transport:
+        """Bind the socket. If the port is still held (a previous socket closing during a reload),
+        retry for up to `wait_for_port` seconds before giving up."""
         loop = asyncio.get_running_loop()
-        proto = cls(handler, allowed)
-        await loop.create_datagram_endpoint(lambda: proto, local_addr=("0.0.0.0", port))
-        return proto
+        deadline = loop.time() + wait_for_port
+        while True:
+            proto = cls(handler, allowed)
+            try:
+                await loop.create_datagram_endpoint(lambda: proto, local_addr=("0.0.0.0", port))
+                return proto
+            except OSError as err:
+                if err.errno != errno.EADDRINUSE or loop.time() >= deadline:
+                    raise
+            await asyncio.sleep(0.2)
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         self._transport = transport  # type: ignore[assignment]
+
+    def connection_lost(self, exc: Exception | None) -> None:
+        self._closed.set()
 
     def datagram_received(self, data: bytes, addr: tuple) -> None:
         ip = addr[0]
@@ -166,6 +182,17 @@ class Transport(asyncio.DatagramProtocol):
         self._transport.sendto(payload, (ip, port))
 
     def close(self) -> None:
+        """Start closing. The port is free only once connection_lost has run; use aclose() to wait."""
         if self._transport is not None:
             self._transport.close()
             self._transport = None
+        else:
+            self._closed.set()
+
+    async def aclose(self) -> None:
+        """Close and wait until the port is released, so the next bind (a reload) can't collide."""
+        self.close()
+        try:
+            await asyncio.wait_for(self._closed.wait(), 2.0)
+        except asyncio.TimeoutError:
+            pass

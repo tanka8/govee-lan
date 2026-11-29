@@ -51,7 +51,7 @@ class Hub:
             await asyncio.gather(self._rescan, return_exceptions=True)
         await asyncio.gather(*(lamp.stop() for lamp in self.lamps.values()))
         if self.transport is not None:
-            self.transport.close()
+            await self.transport.aclose()
 
     def _on_datagram(self, ip: str, cmd: str, data: dict) -> None:
         lamp = self.lamps.get(ip)
@@ -99,5 +99,5 @@ async def probe(hosts: Iterable[str], timeout: float = 2.0) -> dict[str, dict]:
             except asyncio.TimeoutError:
                 pass
     finally:
-        transport.close()
+        await transport.aclose()  # setup binds the same port straight after the form
     return found
