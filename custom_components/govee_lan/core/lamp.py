@@ -163,6 +163,8 @@ class Lamp:
         # is that report (with our own brightness commands applied); a poll that differs from it
         # means someone else changed the lamp, which also ends stream mode.
         self.streaming = False
+        # Streamed fades are off by default: entering stream mode blinks black (tested 2026-11-29).
+        self.stream_fades = False
         self._snapshot: LampState | None = None
         self._shown: LampState | None = None  # the look a stream is showing now, as rgb at its held brightness
         # Per-segment colours painted over the stream: (rgb, brightness 0-255) or None (shows the main look).
@@ -214,7 +216,7 @@ class Lamp:
 
     def _apply(self, new: LampState, transition: float | None) -> None:
         current = (self._shown or self.state) if self.available else None
-        plan = fades.choose(current, new, transition, self.model)
+        plan = fades.choose(current, new, transition, self.model, allow_stream=self.stream_fades)
         if plan.kind == fades.INSTANT:
             self._command(new)
             return
@@ -393,18 +395,28 @@ class Lamp:
 
     async def _steps(self, plan: fades.Plan, gen: int) -> None:
         loop = asyncio.get_running_loop()
-        target_k = plan.end.kelvin if plan.kind == fades.WHITE_STEPS else None
-        if target_k and self._sent.colour != ("kelvin", target_k):
-            await self._paced_send(protocol.kelvin(target_k))
-            self._sent.colour = ("kelvin", target_k)
+        if plan.kind == fades.STEPS_ON:
+            # On at 1% first, so the fade starts from the bottom rather than the stored brightness.
+            await self._paced_send(protocol.brightness(1))
+            self._sent.on, self._sent.brightness = True, 1
+        colour = plan.end.colour if plan.kind != fades.STEPS_OFF else None
+        if colour is not None and self._sent.colour != colour:
+            # The colour or white changes once, by the lamp's own crossfade; brightness then steps.
+            await self._paced_send(protocol.kelvin(colour[1]) if colour[0] == "kelvin" else protocol.color(colour[1]))
+            self._sent.on, self._sent.colour = True, colour
+        if gen != self._gen:
+            return
         t0 = loop.time()
-        for at, level in fades.white_steps(plan):
+        for at, level in fades.steps(plan):
             await asyncio.sleep(max(0.0, t0 + at - loop.time()))
             if gen != self._gen:
                 return
             await self._paced_send(protocol.brightness(level))
             self._sent.on, self._sent.brightness = True, level
-        if plan.kind == fades.WHITE_OFF:
+        if plan.kind == fades.STEPS_OFF:
+            await asyncio.sleep(1.0)  # let the lamp's own fade reach 1% before the (instant) off
+            if gen != self._gen:
+                return
             await self._paced_send(protocol.turn(False))
             self._sent.on = False
         self._start_verify()

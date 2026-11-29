@@ -1,12 +1,15 @@
 """Choosing and computing transitions. Pure functions; no I/O and no Home Assistant imports.
 
-Methods, from what was tested by eye on real lamps (see docs/protocol.md):
-- colour -> colour, including dimming: stream per-segment frames; the lamp's own brightness is
-  held at the higher end and the RGB values carry the change.
-- colour -> off: stream to black, then switch off (no flash on the lamps tested).
-- anything with a white end: the white LEDs only (RGB-made whites look wrong). Short: one
-  command and the lamp's own fade. Long: step the lamp's brightness 1% at a time.
-- off -> on: the lamp's own fade-in, one command.
+Default methods (tanka's choice after the 2026-11-29 tests, because entering stream mode
+shows a short black blink on every lamp tested):
+- a change in colour or white: one command; the lamp crossfades by itself.
+- a brightness change: short (under 5 s) one command and the lamp's own fade; longer, the
+  lamp's brightness stepped 1% at a time, at least 1 s apart.
+- to off: brightness stepped down to 1%, then off (the lamp's own off is instant).
+- from off: short, the lamp's own fade-in (colour sent first); longer, on at 1% and stepped up.
+
+Streamed fades (per-segment frames; smooth, clean end, but a blink at the start) are kept
+behind `allow_stream` for later use.
 """
 
 from __future__ import annotations
@@ -19,10 +22,11 @@ from .models import Model
 INSTANT = "instant"
 STREAM_COLOUR = "stream_colour"
 STREAM_OFF = "stream_off"
-WHITE_STEPS = "white_steps"
-WHITE_OFF = "white_off"
+STEPS = "steps"
+STEPS_OFF = "steps_off"
+STEPS_ON = "steps_on"
 
-LONG_WHITE = 5.0  # seconds; shorter white transitions use the lamp's own fade
+LONG = 5.0  # seconds; shorter brightness changes use the lamp's own fade
 MIN_STEP = 1.0  # seconds between stepped brightness commands
 GAMMA = 2.2  # dimming is interpolated in perceived lightness, so the dim end gets more time
 
@@ -47,27 +51,30 @@ class Plan:
 MAX_DURATION = 3600.0
 
 
-def choose(current: Look | None, target: Look, duration: float | None, model: Model) -> Plan:
+def _colour(look: Look) -> bool:
+    return look.rgb is not None and not look.kelvin
+
+
+def choose(current: Look | None, target: Look, duration: float | None, model: Model, allow_stream: bool = False) -> Plan:
     if not duration or duration <= 0 or current is None:
         return Plan(INSTANT)
     duration = min(float(duration), MAX_DURATION)
+    stream = allow_stream and model.stream
     if not target.on:
         if not current.on:
             return Plan(INSTANT)
-        if current.rgb is not None and not current.kelvin and model.stream:
+        if stream and _colour(current):
             return Plan(STREAM_OFF, duration, current, target, hold=current.brightness)
-        if duration >= LONG_WHITE or current.kelvin:
-            return Plan(WHITE_OFF, duration, current, target)
-        return Plan(INSTANT)
+        return Plan(STEPS_OFF, duration, current, target)  # down to 1%, then off
     if not current.on:
-        return Plan(INSTANT)  # the lamp's own fade-in, already in the new look
-    colour_both = current.rgb is not None and not current.kelvin and target.rgb is not None and not target.kelvin
-    if colour_both and model.stream:
+        if duration >= LONG and target.brightness > 1:
+            return Plan(STEPS_ON, duration, current, target)
+        return Plan(INSTANT)  # the lamp's own fade-in, colour sent first
+    if stream and _colour(current) and _colour(target):
         return Plan(STREAM_COLOUR, duration, current, target, hold=max(current.brightness, target.brightness))
-    white_both = bool(current.kelvin) and bool(target.kelvin)
-    if white_both and duration >= LONG_WHITE and current.brightness != target.brightness:
-        return Plan(WHITE_STEPS, duration, current, target)
-    return Plan(INSTANT)  # white <-> colour: the lamp's own crossfade
+    if duration >= LONG and current.brightness != target.brightness:
+        return Plan(STEPS, duration, current, target)  # colour by the lamp's crossfade, brightness stepped
+    return Plan(INSTANT)
 
 
 def lightness(level: float) -> float:
@@ -108,21 +115,25 @@ def frame_count(duration: float, fps: float) -> int:
 
 
 def white_steps(plan: Plan) -> list[tuple[float, int]]:
-    """(seconds from start, brightness) for a stepped white fade, at least MIN_STEP apart, ending on target."""
-    b0 = plan.start.brightness
-    b1 = 1 if plan.kind == WHITE_OFF else plan.end.brightness
+    """(seconds from start, brightness) for a stepped fade, at least MIN_STEP apart, ending on target.
+
+    STEPS_OFF ends at 1% (the switch-off follows); STEPS_ON starts from 1%.
+    """
+    b0 = 1 if plan.kind == STEPS_ON else plan.start.brightness
+    b1 = 1 if plan.kind == STEPS_OFF else plan.end.brightness
     span = abs(b1 - b0)
     if span == 0:
         return []
     count = max(1, min(span, int(plan.duration // MIN_STEP)))
-    out = []
+    out: list[tuple[float, int]] = []
     for i in range(1, count + 1):
         f = i / count
-        b = round(brightness_at(float(b0), float(b1), f)) if b1 else b0 + (b1 - b0) * f
-        b = max(1, min(100, int(round(b))))
-        t = plan.duration * f
+        b = max(1, min(100, int(round(brightness_at(float(b0), float(b1), f)))))
         if not out or out[-1][1] != b:
-            out.append((t, b))
+            out.append((plan.duration * f, b))
     if out[-1][1] != b1:
         out.append((plan.duration, b1))
     return out
+
+
+steps = white_steps

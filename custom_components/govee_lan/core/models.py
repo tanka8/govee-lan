@@ -33,7 +33,11 @@ MODELS: dict[str, Model] = {
         "Lantern Floor Lamp S", slots=4, kelvin=(2700, 6500), stream=True,
         tested={"stream": "2026-11-29: holds a frame; fade to black smooth, then off with no flash"},
     ),
-    "H60B0": Model("Uplighter Floor Lamp", slots=8, kelvin=(2700, 6500)),
+    "H60B0": Model(
+        "Uplighter Floor Lamp", slots=8, kelvin=(2700, 6500), stream=True,
+        tested={"stream": "2026-11-29: side ring and ripple follow the stream; the bottom downlight does not",
+                "slots": "2026-11-29: 8, two clean halves"},
+    ),
 }
 
 UNKNOWN = Model("Govee light")

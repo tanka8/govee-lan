@@ -21,7 +21,7 @@ def run(coro):
 def test_only_streaming_models_get_segments():
     assert len(make(FakeLamp(), "H6022").segments) == 15
     assert len(make(FakeLamp(), "H61E5").segments) == 12
-    assert make(FakeLamp(), "H60B0").segments == []  # stream not tested on it yet
+    assert len(make(FakeLamp(), "H60B0").segments) == 8  # side ring and ripple; the downlight is separate
     assert make(FakeLamp(), "H9999").segments == []
 
 
