@@ -28,6 +28,7 @@ from .core.hub import Hub
 _LOGGER = logging.getLogger(__name__)
 PLATFORMS = [Platform.LIGHT, Platform.SWITCH]
 SCENE_REFRESH = 7 * 24 * 3600
+CACHE_FORMAT = 2  # entries carry sceneType; older ones are fetched again
 TOGGLE_POLL = timedelta(minutes=10)
 
 
@@ -122,14 +123,14 @@ async def _load_scenes(hass: HomeAssistant, hub: Hub) -> None:
     changed = False
     for sku in sorted({lamp.sku for lamp in hub.lamps.values()}):
         entry = cached.get(sku) if isinstance(cached.get(sku), dict) else None
-        if entry is None or time.time() - float(entry.get("fetched", 0)) > SCENE_REFRESH:
+        if entry is None or entry.get("format") != CACHE_FORMAT or time.time() - float(entry.get("fetched", 0)) > SCENE_REFRESH:
             try:
                 async with asyncio.timeout(20):
                     async with session.get(scenes.CATALOG_URL, params={"sku": sku}, headers=scenes.CATALOG_HEADERS) as resp:
                         resp.raise_for_status()
                         raw = await read_capped(resp, scenes.MAX_CATALOG_BYTES)
                 parsed = scenes.parse_catalog(json.loads(raw), sku)
-                entry = {"fetched": time.time(), "scenes": {k: [p, c] for k, (p, c) in parsed.items()}}
+                entry = {"format": CACHE_FORMAT, "fetched": time.time(), "scenes": {k: [p, c, t] for k, (p, c, t) in parsed.items()}}
                 cached[sku] = entry
                 changed = True
                 _LOGGER.debug("Scene library for %s: %d scenes", sku, len(parsed))
@@ -139,11 +140,11 @@ async def _load_scenes(hass: HomeAssistant, hub: Hub) -> None:
         if entry is None:
             continue
         try:
-            library = {str(k): (str(v[0]), int(v[1])) for k, v in entry["scenes"].items()}
+            library = {str(k): (str(v[0]), int(v[1]), int(v[2]) if len(v) > 2 else -1) for k, v in entry["scenes"].items()}
         except (KeyError, TypeError, ValueError, IndexError, AttributeError):
             continue
         for lamp in hub.lamps.values():
             if lamp.sku == sku:
-                lamp.set_scenes(library)
+                lamp.set_scenes(scenes.playable(library, lamp.model.lan_scene_types))
     if changed:
         await store.async_save(cached)

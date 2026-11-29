@@ -107,15 +107,15 @@ MAX_CATALOG_BYTES = 2_000_000
 MAX_NAME = 64
 
 
-def parse_catalog(obj: object, sku: str) -> dict[str, tuple[str, int]]:
-    """{scene name: (scenceParam, sceneCode)} for every scene that encodes cleanly; first name wins."""
+def parse_catalog(obj: object, sku: str) -> dict[str, tuple[str, int, int]]:
+    """{scene name: (scenceParam, sceneCode, sceneType)} for every scene that encodes cleanly; first name wins."""
     if not isinstance(obj, dict) or obj.get("status") != 200:
         raise ValueError("catalogue unavailable")
     data = obj.get("data")
     categories = data.get("categories") if isinstance(data, dict) else None
     if not isinstance(categories, list):
         raise ValueError("catalogue has no categories")
-    out: dict[str, tuple[str, int]] = {}
+    out: dict[str, tuple[str, int, int]] = {}
     for category in categories:
         if not isinstance(category, dict) or not isinstance(category.get("scenes"), list):
             continue
@@ -138,6 +138,12 @@ def parse_catalog(obj: object, sku: str) -> dict[str, tuple[str, int]]:
                     encode(sku, param, code)
                 except ValueError:
                     continue
-                out[name] = (param, code)
+                kind = effect.get("sceneType")
+                out[name] = (param, code, kind if type(kind) is int else -1)
                 break
     return out
+
+
+def playable(library: dict[str, tuple[str, int, int]], allowed: frozenset[int] | None) -> dict[str, tuple[str, int]]:
+    """The scenes a model can play over the LAN: (scenceParam, sceneCode) by name."""
+    return {name: (p, c) for name, (p, c, kind) in library.items() if allowed is None or kind in allowed}

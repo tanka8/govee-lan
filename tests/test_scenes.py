@@ -57,7 +57,11 @@ def test_parse_catalog_keeps_playable_scenes_and_drops_junk():
         ]},
         {"categoryName": "Odd", "scenes": "not a list"},
     ]}}
-    assert scenes.parse_catalog(catalog, "H61E5") == {"Forest": ("AQI=", 212), "Rainbow": ("", 22)}
+    parsed = scenes.parse_catalog(catalog, "H61E5")
+    assert parsed == {"Forest": ("AQI=", 212, -1), "Rainbow": ("", 22, -1)}
+    library = {"Rainbow": ("", 22, 0), "Fire": ("UAEA", 9, 5)}
+    assert scenes.playable(library, frozenset({0})) == {"Rainbow": ("", 22)}
+    assert scenes.playable(library, None) == {"Rainbow": ("", 22), "Fire": ("UAEA", 9)}
     for bad in ({"status": 500}, [], {"status": 200, "data": {}}):
         with pytest.raises(ValueError):
             scenes.parse_catalog(bad, "H61E5")
