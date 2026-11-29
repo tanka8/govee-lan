@@ -112,25 +112,42 @@ def test_same_brightness_crossfade_hands_over_with_a_colour_command():
     assert fake.rgb == (255, 30, 0) and not fake.streaming and not lamp.streaming
 
 
-def test_dimming_holds_the_last_frame_and_the_next_command_leaves_stream_mode():
+def test_a_dim_ends_back_in_normal_mode_at_the_target_brightness():
     async def go():
         fake = FakeLamp(on=True, brightness=70, rgb=AMBER)
         lamp, _ = make(fake)
         lamp.start()
         await asyncio.sleep(0.05)
         lamp.turn_on(brightness=35, transition=0.2)
-        await asyncio.sleep(0.4)
-        held = lamp.streaming, fake.streaming, fake.frames[-1][0]
-        lamp.turn_on(kelvin=2700)
-        await asyncio.sleep(0.3)
+        await asyncio.sleep(0.8)
         await lamp.stop()
-        return fake, lamp, held
+        return fake, lamp
 
-    fake, lamp, held = run(go())
-    assert held[0] and held[1]
-    assert held[2] == tuple(round(v * 35 / 70) for v in AMBER)
-    assert not fake.streaming and fake.kelvin == 2700 and fake.brightness == 35
-    assert not lamp.streaming
+    fake, lamp = run(go())
+    assert fake.commands() == ["arm", "brightness", "colorwc"]
+    dimmed = tuple(round(v * 35 / 70) for v in AMBER)
+    assert dimmed in [f[0] for f in fake.frames]  # the fade reached half strength at the held setting
+    assert fake.frames[-1][0] == AMBER  # then full strength once the setting moved to 35
+    assert not fake.streaming and not lamp.streaming
+    assert fake.brightness == 35 and fake.rgb == AMBER
+
+
+def test_a_brighter_fade_starts_without_changing_the_look():
+    async def go():
+        fake = FakeLamp(on=True, brightness=20, rgb=AMBER)
+        lamp, _ = make(fake)
+        lamp.start()
+        await asyncio.sleep(0.05)
+        lamp.turn_on(brightness=40, transition=0.2)
+        await asyncio.sleep(0.8)
+        await lamp.stop()
+        return fake
+
+    fake = run(go())
+    assert fake.frames[0][0] == AMBER  # first frame at the current setting matches the current look
+    assert fake.frames[1][0] == tuple(round(v * 20 / 40) for v in AMBER)  # then rebased to 40
+    assert fake.commands() == ["arm", "brightness", "colorwc"]
+    assert fake.brightness == 40 and fake.rgb == AMBER and not fake.streaming
 
 
 def test_a_new_command_stops_a_fade():
@@ -174,14 +191,14 @@ def test_white_fade_steps_brightness_on_the_white_leds():
     assert fake.brightness == 4 and fake.kelvin == 2700
 
 
-def test_an_outside_change_during_a_held_stream_is_adopted():
+def test_an_outside_change_after_a_fade_is_adopted():
     async def go():
         fake = FakeLamp(on=True, brightness=70, rgb=AMBER)
         lamp, seen = make(fake)
         lamp.start()
         await asyncio.sleep(0.05)
         lamp.turn_on(brightness=35, transition=0.1)
-        await asyncio.sleep(0.25)
+        await asyncio.sleep(0.8)  # the fade and its verification are done
         fake.on = False  # someone switched it off at the lamp
         await asyncio.sleep(0.3)
         await lamp.stop()

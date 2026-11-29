@@ -60,7 +60,7 @@ def test_a_command_changes_ha_state_once_and_converges():
 
     fake, lamp, seen = run(go())
     assert seen == [LampState(True, 20, None, 2700)]  # one change, straight to the target
-    assert fake.commands() == ["brightness", "colorwc"]  # brightness switches it on; no resend
+    assert fake.commands() == ["colorwc", "brightness"]  # colour first switches it on in the new look; no resend
     assert fake.on and fake.brightness == 20 and fake.kelvin == 2702
 
 

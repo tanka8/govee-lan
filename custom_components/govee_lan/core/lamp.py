@@ -60,6 +60,10 @@ class LampState:
         return cls(on, level, rgb, None)  # type: ignore[arg-type]
 
 
+def _scaled(rgb: tuple[float, float, float], k: float) -> tuple[float, float, float]:
+    return (min(255.0, rgb[0] * k), min(255.0, rgb[1] * k), min(255.0, rgb[2] * k))
+
+
 def kelvin_to_rgb(kelvin: int) -> RGB:
     """Approximate RGB for a colour temperature (Tanner Helland's fit), for unpainted segments."""
     t = max(1000, min(40000, kelvin)) / 100
@@ -316,22 +320,21 @@ class Lamp:
     async def _stream(self, plan: fades.Plan, gen: int) -> None:
         loop = asyncio.get_running_loop()
         fps = self.timing.fps
+        first = fades.frame_colour(plan, 0.0)  # relative to plan.hold
+        lan = self._sent.brightness or plan.start.brightness  # the lamp's brightness setting now
         if not self.streaming:
             await self._paced_send(protocol.razer(protocol.ARM))  # once per stream session
             self.streaming = True
             self._snapshot = self.reported
-            await asyncio.sleep(self.timing.gap)  # frames after the arm packet, as in the tests on real lamps
+        # The first frame goes straight after the arm packet: a gap showed as a moment of black.
+        # It is scaled to the lamp's current brightness setting, so the look doesn't change.
+        self._frame(_scaled(first, plan.hold / lan))
+        if lan != plan.hold:
+            await self._rebase(plan.hold, first, gen)
             if gen != self._gen:
                 return
-        first = fades.frame_colour(plan, 0.0)
+        await asyncio.sleep(0.04)
         self._frame(first)
-        self._frame(first)
-        if self._sent.brightness != plan.hold:
-            # Only reached when the fade goes brighter than the lamp is now (untested by eye).
-            await self._paced_send(protocol.brightness(plan.hold))
-            self._sent.on, self._sent.brightness = True, plan.hold
-            if self._snapshot is not None:
-                self._snapshot = replace(self._snapshot, brightness=plan.hold)
         n = fades.frame_count(plan.duration, fps)
         t0 = loop.time()
         rgb = first
@@ -353,15 +356,35 @@ class Lamp:
             self._sent.colour = None  # the lamp keeps its pre-stream colour; resend on the next turn-on
             self._end_stream()
             self._start_verify()
-        elif plan.end.brightness == plan.hold and plan.end.rgb is not None:
-            # Same colour and brightness as the last frame: a plain colour command hands over with
-            # no visible change (tested), and puts the lamp back in normal mode.
-            await self._paced_send(protocol.color(plan.end.rgb))
-            self._sent.colour = ("rgb", plan.end.rgb)
-            self._end_stream()
-            self._start_verify()
-        # Otherwise the lamp stays in stream mode holding the last frame (its brightness setting
-        # is still plan.hold). The next normal command leaves stream mode.
+            return
+        end_rgb = plan.end.rgb or (255, 255, 255)
+        if plan.end.brightness != plan.hold:
+            # Move the lamp's brightness setting to the target and, in the same moment, show the
+            # end colour at full strength, so the output stays where the last frame left it.
+            await self._rebase(plan.end.brightness, end_rgb, gen)
+            if gen != self._gen:
+                return
+            await asyncio.sleep(0.25)
+        # Same colour and brightness as what is showing: a plain colour command hands over with
+        # no visible change (tested), and puts the lamp back in normal mode.
+        await self._paced_send(protocol.color(end_rgb))
+        self._sent.colour = ("rgb", end_rgb)
+        self._end_stream()
+        self._start_verify()
+
+    async def _rebase(self, level: int, frame: tuple[float, float, float], gen: int) -> None:
+        """Change the lamp's brightness setting during a stream without changing its output:
+        the brightness command and a frame scaled for the new setting go out back to back."""
+        await self._paced_send(protocol.brightness(level))
+        if gen != self._gen:
+            return
+        self._frame(frame)
+        self._sent.on, self._sent.brightness = True, level
+        if self._snapshot is not None:
+            self._snapshot = replace(self._snapshot, brightness=level)
+        await asyncio.sleep(0.04)
+        if gen == self._gen:
+            self._frame(frame)
 
     def _end_stream(self) -> None:
         self.streaming = False
@@ -400,7 +423,17 @@ class Lamp:
         if s.on is not True:
             if self._power_via_turn and s.on is False:
                 return protocol.turn(True), lambda: setattr(s, "on", True)
-            # A brightness command switches the lamp on at the target level; colour follows.
+            colour = want.colour
+            if colour is not None and s.colour != colour:
+                # Colour first: a colour command switches the lamp on already in the new colour.
+                # Brightness first showed the stored look (e.g. white) and then faded (tested).
+                packet = protocol.kelvin(colour[1]) if colour[0] == "kelvin" else protocol.color(colour[1])
+
+                def on_in_colour() -> None:
+                    s.on, s.colour = True, colour
+                return packet, on_in_colour
+
+            # A brightness command switches the lamp on at the target level.
             def after() -> None:
                 s.on, s.brightness = True, want.brightness
             return protocol.brightness(want.brightness), after
