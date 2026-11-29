@@ -93,3 +93,24 @@ def test_transport_refuses_to_send_to_unknown_addresses():
             t.close()
 
     assert asyncio.run(run())
+
+
+def test_a_reload_can_rebind_the_port_at_once_and_waits_for_a_held_one():
+    async def go():
+        h = lambda *a: None  # noqa: E731
+        t1 = await protocol.Transport.open(h, port=0)
+        port = t1._transport.get_extra_info("sockname")[1]
+        await t1.aclose()  # the port is free when this returns
+        t2 = await protocol.Transport.open(h, port=port, wait_for_port=0)
+
+        async def release_later():
+            await asyncio.sleep(0.3)
+            await t2.aclose()
+
+        task = asyncio.create_task(release_later())
+        t3 = await protocol.Transport.open(h, port=port, wait_for_port=2)  # waits for t2 to let go
+        await task
+        await t3.aclose()
+        return True
+
+    assert asyncio.run(go())
