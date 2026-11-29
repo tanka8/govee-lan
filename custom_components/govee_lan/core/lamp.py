@@ -16,7 +16,7 @@ from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, replace
 from typing import Any
 
-from . import protocol
+from . import fades, protocol
 from .models import Model, clamp_kelvin, model_for
 
 _LOGGER = logging.getLogger(__name__)
@@ -91,6 +91,7 @@ class Timing:
     stale_window: float = 1.0  # after a timeout, a late reply in this window is discarded
     misses_unavailable: int = 3
     sync_retry: float = 2.0  # poll this often until the first reply, not every poll_interval
+    fps: float = 12.0  # per-segment stream frames per second during a fade
 
 
 @dataclass
@@ -138,6 +139,13 @@ class Lamp:
         self._misses = 0
         self._tasks: list[asyncio.Task] = []
         self._verify_task: asyncio.Task | None = None
+        self._fade_task: asyncio.Task | None = None
+        # In stream mode devStatus keeps reporting the look from before the stream. `_snapshot`
+        # is that report (with our own brightness commands applied); a poll that differs from it
+        # means someone else changed the lamp, which also ends stream mode.
+        self.streaming = False
+        self._snapshot: LampState | None = None
+        self._shown: LampState | None = None  # the look a stream is showing now, as rgb at its held brightness
 
     # ---- lifecycle ----
 
@@ -148,7 +156,7 @@ class Lamp:
         ]
 
     async def stop(self) -> None:
-        tasks = self._tasks + ([self._verify_task] if self._verify_task else [])
+        tasks = self._tasks + [t for t in (self._verify_task, self._fade_task) if t]
         for t in tasks:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -165,7 +173,9 @@ class Lamp:
 
     # ---- commands ----
 
-    def turn_on(self, brightness: int | None = None, rgb: RGB | None = None, kelvin: int | None = None) -> None:
+    def turn_on(
+        self, brightness: int | None = None, rgb: RGB | None = None, kelvin: int | None = None, transition: float | None = None
+    ) -> None:
         base = self.state or LampState(False, 100, None, None)  # before the first reply: no colour to impose
         new = replace(base, on=True)
         if brightness is not None:
@@ -175,26 +185,137 @@ class Lamp:
         elif rgb is not None:
             new = replace(new, rgb=tuple(max(0, min(255, int(v))) for v in rgb), kelvin=None)  # type: ignore[arg-type]
         self._power_via_turn = brightness is None and rgb is None and kelvin is None
-        self._command(new)
+        self._apply(new, transition)
 
-    def turn_off(self) -> None:
+    def turn_off(self, transition: float | None = None) -> None:
         base = self.state or LampState(False, 100, None, None)
-        self._command(replace(base, on=False))
+        self._apply(replace(base, on=False), transition)
 
-    def _command(self, new: LampState) -> None:
+    def _apply(self, new: LampState, transition: float | None) -> None:
+        current = (self._shown or self.state) if self.available else None
+        plan = fades.choose(current, new, transition, self.model)
+        if plan.kind == fades.INSTANT:
+            self._command(new)
+            return
+        keep_streaming = self.streaming and plan.kind in (fades.STREAM_COLOUR, fades.STREAM_OFF)
+        self._begin(new, keep_streaming=keep_streaming)
+        self._fade_task = self._create_task(self._run_fade(plan, self._gen), f"govee_lan fade {self.ip}")
+
+    def _begin(self, new: LampState, keep_streaming: bool = False) -> bool:
+        """Start a new generation: stop what the last one was doing and show `new` in HA."""
         self._gen += 1
         self._resent = False
         self._last_command = time.monotonic()
         self._cancel_verify()
+        if self._fade_task is not None and not self._fade_task.done():
+            self._fade_task.cancel()
+        self._fade_task = None
+        if self.streaming and not keep_streaming:
+            # The next normal command leaves stream mode. The lamp's stored colour is the one
+            # from before the stream, so colour must be sent again.
+            self._sent.colour = None
+            self.streaming = False
+            self._shown = None
         changed = new != self.state
-        if not changed:
-            # Asked again for what we think it already is: the lamp may have been changed since the
-            # last poll, so send every attribute rather than the (empty) difference.
-            self._sent = _Sent()
         self.state = new
         if changed:
             self._notify()
+        return changed
+
+    def _command(self, new: LampState) -> None:
+        if not self._begin(new):
+            # Asked again for what we think it already is: the lamp may have been changed since
+            # the last poll, so send every attribute rather than the (empty) difference.
+            self._sent = _Sent()
         self._wake.set()
+
+    # ---- fades ----
+
+    def _frame(self, rgb: tuple[float, float, float]) -> None:
+        slots = self.model.slots or 1
+        try:
+            self._send_raw(self.ip, protocol.razer(protocol.razer_frame([rgb] * slots)))
+        except (OSError, ConnectionError, ValueError) as err:
+            _LOGGER.debug("Frame to %s failed: %s", self.ip, err)
+
+    async def _run_fade(self, plan: fades.Plan, gen: int) -> None:
+        if plan.kind in (fades.STREAM_COLOUR, fades.STREAM_OFF):
+            await self._stream(plan, gen)
+        else:
+            await self._steps(plan, gen)
+
+    async def _stream(self, plan: fades.Plan, gen: int) -> None:
+        loop = asyncio.get_running_loop()
+        fps = self.timing.fps
+        if not self.streaming:
+            await self._paced_send(protocol.razer(protocol.ARM))  # once per stream session
+            self.streaming = True
+            self._snapshot = self.reported
+            await asyncio.sleep(self.timing.gap)  # frames after the arm packet, as in the tests on real lamps
+            if gen != self._gen:
+                return
+        first = fades.frame_colour(plan, 0.0)
+        self._frame(first)
+        self._frame(first)
+        if self._sent.brightness != plan.hold:
+            # Only reached when the fade goes brighter than the lamp is now (untested by eye).
+            await self._paced_send(protocol.brightness(plan.hold))
+            self._sent.on, self._sent.brightness = True, plan.hold
+            if self._snapshot is not None:
+                self._snapshot = replace(self._snapshot, brightness=plan.hold)
+        n = fades.frame_count(plan.duration, fps)
+        t0 = loop.time()
+        rgb = first
+        for i in range(1, n + 1):
+            await asyncio.sleep(max(0.0, t0 + i / fps - loop.time()))
+            if gen != self._gen:
+                return
+            rgb = fades.frame_colour(plan, i / n)
+            self._frame(rgb)
+            self._shown = LampState(True, plan.hold, tuple(round(v) for v in rgb), None)  # type: ignore[arg-type]
+        for _ in range(2):  # the final frame matters most; send it again in case one is lost
+            await asyncio.sleep(0.05)
+            if gen != self._gen:
+                return
+            self._frame(rgb)
+        if plan.kind == fades.STREAM_OFF:
+            await self._paced_send(protocol.turn(False))
+            self._sent.on = False
+            self._sent.colour = None  # the lamp keeps its pre-stream colour; resend on the next turn-on
+            self._end_stream()
+            self._start_verify()
+        elif plan.end.brightness == plan.hold and plan.end.rgb is not None:
+            # Same colour and brightness as the last frame: a plain colour command hands over with
+            # no visible change (tested), and puts the lamp back in normal mode.
+            await self._paced_send(protocol.color(plan.end.rgb))
+            self._sent.colour = ("rgb", plan.end.rgb)
+            self._end_stream()
+            self._start_verify()
+        # Otherwise the lamp stays in stream mode holding the last frame (its brightness setting
+        # is still plan.hold). The next normal command leaves stream mode.
+
+    def _end_stream(self) -> None:
+        self.streaming = False
+        self._shown = None
+        self._snapshot = None
+
+    async def _steps(self, plan: fades.Plan, gen: int) -> None:
+        loop = asyncio.get_running_loop()
+        target_k = plan.end.kelvin if plan.kind == fades.WHITE_STEPS else None
+        if target_k and self._sent.colour != ("kelvin", target_k):
+            await self._paced_send(protocol.kelvin(target_k))
+            self._sent.colour = ("kelvin", target_k)
+        t0 = loop.time()
+        for at, level in fades.white_steps(plan):
+            await asyncio.sleep(max(0.0, t0 + at - loop.time()))
+            if gen != self._gen:
+                return
+            await self._paced_send(protocol.brightness(level))
+            self._sent.on, self._sent.brightness = True, level
+        if plan.kind == fades.WHITE_OFF:
+            await self._paced_send(protocol.turn(False))
+            self._sent.on = False
+        self._start_verify()
 
     # ---- sending ----
 
@@ -328,10 +449,12 @@ class Lamp:
 
     def _busy(self) -> bool:
         verifying = self._verify_task is not None and not self._verify_task.done()
+        fading = self._fade_task is not None and not self._fade_task.done()
         recent = time.monotonic() - self._last_command < self.timing.quiet_after_command
-        return self._wake.is_set() or verifying or recent
+        return self._wake.is_set() or verifying or fading or recent
 
     def _adopt(self, got: LampState) -> None:
+        self._end_stream()
         self._sent = _Sent(got.on, got.brightness, got.colour)
         if got != self.state:
             self.state = got
@@ -351,6 +474,13 @@ class Lamp:
             got = await self._query()
             if got is None or gen != self._gen or self._busy():
                 continue
+            if self.streaming:
+                # devStatus can't see the stream; only a change from the pre-stream report means
+                # someone else touched the lamp (which also ends stream mode).
+                if self._snapshot is not None and not matches(self._snapshot, got):
+                    _LOGGER.debug("%s changed outside Home Assistant during a stream: %s", self.ip, got)
+                    self._adopt(got)
+                continue
             if self.state is None or not matches(self.state, got):
                 if self.state is not None:
                     _LOGGER.debug("%s changed outside Home Assistant: %s -> %s", self.ip, self.state, got)
@@ -364,6 +494,7 @@ class Lamp:
             "state": self.state.__dict__ if self.state else None,
             "reported": self.reported.__dict__ if self.reported else None,
             "sent": self._sent.__dict__,
+            "streaming": self.streaming,
             "info": self.info,
             "misses": self._misses,
         }

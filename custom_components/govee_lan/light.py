@@ -8,8 +8,10 @@ from homeassistant.components.light import (
     ATTR_BRIGHTNESS,
     ATTR_COLOR_TEMP_KELVIN,
     ATTR_RGB_COLOR,
+    ATTR_TRANSITION,
     ColorMode,
     LightEntity,
+    LightEntityFeature,
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
@@ -40,6 +42,7 @@ class GoveeLight(LightEntity):
     _attr_name = None
     _attr_should_poll = False
     _attr_supported_color_modes = {ColorMode.COLOR_TEMP, ColorMode.RGB}
+    _attr_supported_features = LightEntityFeature.TRANSITION
 
     def __init__(self, lamp: Lamp) -> None:
         self._lamp = lamp
@@ -97,7 +100,8 @@ class GoveeLight(LightEntity):
             brightness=to_percent(brightness) if brightness is not None else None,
             rgb=kwargs.get(ATTR_RGB_COLOR),
             kelvin=kwargs.get(ATTR_COLOR_TEMP_KELVIN),
+            transition=kwargs.get(ATTR_TRANSITION),
         )
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        self._lamp.turn_off()
+        self._lamp.turn_off(transition=kwargs.get(ATTR_TRANSITION))
