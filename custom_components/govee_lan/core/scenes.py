@@ -64,11 +64,12 @@ def encode(sku: str, scence_param: str, code: int) -> list[bytes]:
     if not isinstance(code, int) or not 0 < code <= 0xFFFF:
         raise ValueError("scene code out of range")
     try:
-        raw = base64.b64decode(scence_param, validate=True)
+        raw = base64.b64decode(scence_param or "", validate=True)
     except (binascii.Error, ValueError, TypeError) as err:
         raise ValueError("scene parameters are not base64") from err
-    if not raw or len(raw) > MAX_PARAM_BYTES:
-        raise ValueError("scene parameters empty or too large")
+    if len(raw) > MAX_PARAM_BYTES:
+        raise ValueError("scene parameters too large")
+    # Built-in scenes have no parameters, only a code; govee2mqtt sends them framed the same way.
     rules = rules_for(sku)
     params = apply_rules(rules, raw)
 
@@ -93,3 +94,50 @@ def encode(sku: str, scence_param: str, code: int) -> list[bytes]:
 
 def pt_real_payload(lines: list[bytes]) -> list[str]:
     return [base64.b64encode(line).decode() for line in lines]
+
+
+# Govee's public scene library, the one the Govee Home app reads. Unofficial: it wants the app's
+# headers and may change; scenes simply disappear if it does.
+CATALOG_URL = "https://app2.govee.com/appsku/v1/light-effect-libraries"
+CATALOG_HEADERS = {
+    "AppVersion": "6.5.02",
+    "User-Agent": "GoveeHome/6.5.02 (com.ihoment.GoVeeSensor; build:2; iOS 16.5.0) Alamofire/5.6.4",
+}
+MAX_CATALOG_BYTES = 2_000_000
+MAX_NAME = 64
+
+
+def parse_catalog(obj: object, sku: str) -> dict[str, tuple[str, int]]:
+    """{scene name: (scenceParam, sceneCode)} for every scene that encodes cleanly; first name wins."""
+    if not isinstance(obj, dict) or obj.get("status") != 200:
+        raise ValueError("catalogue unavailable")
+    data = obj.get("data")
+    categories = data.get("categories") if isinstance(data, dict) else None
+    if not isinstance(categories, list):
+        raise ValueError("catalogue has no categories")
+    out: dict[str, tuple[str, int]] = {}
+    for category in categories:
+        if not isinstance(category, dict) or not isinstance(category.get("scenes"), list):
+            continue
+        for scene in category["scenes"]:
+            if not isinstance(scene, dict):
+                continue
+            name = scene.get("sceneName")
+            if not isinstance(name, str) or not name.strip() or len(name) > MAX_NAME:
+                continue
+            name = " ".join(name.split())
+            if name in out:
+                continue
+            for effect in scene.get("lightEffects") or []:
+                if not isinstance(effect, dict):
+                    continue
+                param, code = effect.get("scenceParam") or "", effect.get("sceneCode")
+                if not isinstance(param, str) or type(code) is not int:
+                    continue
+                try:
+                    encode(sku, param, code)
+                except ValueError:
+                    continue
+                out[name] = (param, code)
+                break
+    return out

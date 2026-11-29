@@ -1,4 +1,4 @@
-"""Light entities: one per lamp."""
+"""Light entities: one per lamp, plus its segments."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from typing import Any
 from homeassistant.components.light import (
     ATTR_BRIGHTNESS,
     ATTR_COLOR_TEMP_KELVIN,
+    ATTR_EFFECT,
     ATTR_RGB_COLOR,
     ATTR_TRANSITION,
     ColorMode,
@@ -15,12 +16,11 @@ from homeassistant.components.light import (
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
-from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from . import GoveeLanConfigEntry
-from .const import DOMAIN
 from .core.lamp import Lamp
+from .entity import device_for
 
 
 def to_percent(brightness: int) -> int:
@@ -35,21 +35,10 @@ async def async_setup_entry(
     hass: HomeAssistant, entry: GoveeLanConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback
 ) -> None:
     entities: list[LightEntity] = []
-    for lamp in entry.runtime_data.lamps.values():
+    for lamp in entry.runtime_data.hub.lamps.values():
         entities.append(GoveeLight(lamp))
         entities.extend(GoveeSegment(lamp, i) for i in range(len(lamp.segments)))
     async_add_entities(entities)
-
-
-def _device(lamp: Lamp) -> tuple[str, DeviceInfo]:
-    compact = lamp.device_id.replace(":", "").lower()
-    return compact, DeviceInfo(
-        identifiers={(DOMAIN, compact)},
-        manufacturer="Govee",
-        model=lamp.model.name,
-        model_id=lamp.sku,
-        name=f"{lamp.model.name} {compact[-4:].upper()}",
-    )
 
 
 class GoveeSegment(LightEntity):
@@ -63,7 +52,7 @@ class GoveeSegment(LightEntity):
     def __init__(self, lamp: Lamp, index: int) -> None:
         self._lamp = lamp
         self._index = index
-        compact, self._attr_device_info = _device(lamp)
+        compact, self._attr_device_info = device_for(lamp)
         self._attr_unique_id = f"{compact}-segment-{index + 1:03d}"
         self._attr_name = f"Segment {index + 1:03d}"
 
@@ -113,11 +102,10 @@ class GoveeLight(LightEntity):
     _attr_name = None
     _attr_should_poll = False
     _attr_supported_color_modes = {ColorMode.COLOR_TEMP, ColorMode.RGB}
-    _attr_supported_features = LightEntityFeature.TRANSITION
 
     def __init__(self, lamp: Lamp) -> None:
         self._lamp = lamp
-        compact, self._attr_device_info = _device(lamp)
+        compact, self._attr_device_info = device_for(lamp)
         self._attr_unique_id = compact
         self._attr_min_color_temp_kelvin, self._attr_max_color_temp_kelvin = lamp.model.kelvin
 
@@ -133,6 +121,21 @@ class GoveeLight(LightEntity):
     @property
     def available(self) -> bool:
         return self._lamp.available and self._lamp.state is not None
+
+    @property
+    def supported_features(self) -> LightEntityFeature:
+        features = LightEntityFeature.TRANSITION
+        if self._lamp.scenes:
+            features |= LightEntityFeature.EFFECT
+        return features
+
+    @property
+    def effect_list(self) -> list[str] | None:
+        return list(self._lamp.scenes) or None
+
+    @property
+    def effect(self) -> str | None:
+        return self._lamp.effect
 
     @property
     def is_on(self) -> bool | None:
@@ -160,6 +163,11 @@ class GoveeLight(LightEntity):
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         brightness = kwargs.get(ATTR_BRIGHTNESS)
+        if kwargs.get(ATTR_EFFECT):
+            self._lamp.play_scene(kwargs[ATTR_EFFECT])
+            if brightness is not None:
+                self._lamp.turn_on(brightness=to_percent(brightness))  # scenes keep playing at a new brightness
+            return
         self._lamp.turn_on(
             brightness=to_percent(brightness) if brightness is not None else None,
             rgb=kwargs.get(ATTR_RGB_COLOR),

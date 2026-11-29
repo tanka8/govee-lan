@@ -19,5 +19,19 @@
     "abort": {
       "single_instance_allowed": "Govee LAN is already set up."
     }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Govee API key (optional)",
+        "description": "Only needed for the zone switches the LAN API can't change (gradient, and the Uplighter's bottom, side and ripple lights). Light state never comes from Govee's cloud. Leave empty to turn the switches off.",
+        "data": {
+          "api_key": "API key"
+        }
+      }
+    },
+    "error": {
+      "invalid_key": "That doesn't look like a Govee API key."
+    }
   }
 }

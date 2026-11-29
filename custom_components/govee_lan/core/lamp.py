@@ -18,6 +18,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from . import fades, protocol
+from . import scenes as scene_codec
 from .models import Model, clamp_kelvin, model_for
 
 _LOGGER = logging.getLogger(__name__)
@@ -83,13 +84,16 @@ RGB_TOLERANCE = 2
 BRIGHTNESS_TOLERANCE = 1
 
 
-def matches(want: LampState, got: LampState) -> bool:
+def matches(want: LampState, got: LampState, colour: bool = True) -> bool:
+    """Does the lamp's report match what we want? `colour=False` while a scene plays."""
     if want.on != got.on:
         return False
     if not want.on:
         return True  # an off lamp reports its stored look; nothing else to compare
     if abs(want.brightness - got.brightness) > BRIGHTNESS_TOLERANCE:
         return False
+    if not colour:
+        return True
     if want.kelvin:
         return got.kelvin is not None and abs(want.kelvin - got.kelvin) <= KELVIN_TOLERANCE
     if want.rgb is not None:
@@ -165,6 +169,8 @@ class Lamp:
         self.streaming = False
         # Streamed fades are off by default: entering stream mode blinks black (tested 2026-11-29).
         self.stream_fades = False
+        self.scenes: dict[str, tuple[str, int]] = {}  # name -> (scenceParam, sceneCode), from the library
+        self.effect: str | None = None  # the scene playing; devStatus can't see it
         self._snapshot: LampState | None = None
         self._shown: LampState | None = None  # the look a stream is showing now, as rgb at its held brightness
         # Per-segment colours painted over the stream: (rgb, brightness 0-255) or None (shows the main look).
@@ -208,24 +214,55 @@ class Lamp:
         elif rgb is not None:
             new = replace(new, rgb=tuple(max(0, min(255, int(v))) for v in rgb), kelvin=None)  # type: ignore[arg-type]
         self._power_via_turn = brightness is None and rgb is None and kelvin is None
-        self._apply(new, transition)
+        # Brightness (or just "on") while a scene plays keeps the scene: Govee scenes take brightness.
+        keep_effect = self.effect is not None and rgb is None and kelvin is None
+        self._apply(new, transition, keep_effect=keep_effect)
 
     def turn_off(self, transition: float | None = None) -> None:
         base = self.state or LampState(False, 100, None, None)
         self._apply(replace(base, on=False), transition)
 
-    def _apply(self, new: LampState, transition: float | None) -> None:
+    def _apply(self, new: LampState, transition: float | None, keep_effect: bool = False) -> None:
         current = (self._shown or self.state) if self.available else None
-        plan = fades.choose(current, new, transition, self.model, allow_stream=self.stream_fades)
+        plan = fades.choose(current, new, transition, self.model, allow_stream=self.stream_fades and not keep_effect)
         if plan.kind == fades.INSTANT:
-            self._command(new)
+            self._command(new, keep_effect=keep_effect)
             return
         keep_streaming = self.streaming and plan.kind in (fades.STREAM_COLOUR, fades.STREAM_OFF)
-        self._begin(new, keep_streaming=keep_streaming)
+        self._begin(new, keep_streaming=keep_streaming, keep_effect=keep_effect)
         self._fade_task = self._create_task(self._run_fade(plan, self._gen), f"govee_lan fade {self.ip}")
 
-    def _begin(self, new: LampState, keep_streaming: bool = False) -> bool:
+    def set_scenes(self, library: dict[str, tuple[str, int]]) -> None:
+        if library != self.scenes:
+            self.scenes = library
+            self._notify()
+
+    def play_scene(self, name: str) -> None:
+        """Play a scene from Govee's library over the LAN (`ptReal`)."""
+        entry = self.scenes.get(name)
+        if entry is None:
+            raise ValueError(f"unknown scene {name!r}")
+        lines = scene_codec.encode(self.sku, *entry)
+        main = self.state or LampState(False, 100, None, None)
+        self._begin(replace(main, on=True))
+        self.effect = name
+        self._notify()
+        self._fade_task = self._create_task(self._play(lines, self._gen), f"govee_lan scene {self.ip}")
+
+    async def _play(self, lines: list[bytes], gen: int) -> None:
+        if self._sent.on is not True:
+            await self._paced_send(protocol.turn(True))
+            self._sent.on = True
+        if gen != self._gen:
+            return
+        await self._paced_send(protocol.pt_real(scene_codec.pt_real_payload(lines)))
+        self._sent.colour = None  # the scene sets the look; a later colour command must be sent
+        self._start_verify()
+
+    def _begin(self, new: LampState, keep_streaming: bool = False, keep_effect: bool = False) -> bool:
         """Start a new generation: stop what the last one was doing and show `new` in HA."""
+        if not keep_effect:
+            self.effect = None
         self._gen += 1
         self._resent = False
         self._last_command = time.monotonic()
@@ -247,8 +284,8 @@ class Lamp:
             self._notify()
         return changed
 
-    def _command(self, new: LampState) -> None:
-        if not self._begin(new):
+    def _command(self, new: LampState, keep_effect: bool = False) -> None:
+        if not self._begin(new, keep_effect=keep_effect) and not keep_effect:
             # Asked again for what we think it already is: the lamp may have been changed since
             # the last poll, so send every attribute rather than the (empty) difference.
             self._sent = _Sent()
@@ -399,7 +436,7 @@ class Lamp:
             # On at 1% first, so the fade starts from the bottom rather than the stored brightness.
             await self._paced_send(protocol.brightness(1))
             self._sent.on, self._sent.brightness = True, 1
-        colour = plan.end.colour if plan.kind != fades.STEPS_OFF else None
+        colour = plan.end.colour if plan.kind != fades.STEPS_OFF and self.effect is None else None
         if colour is not None and self._sent.colour != colour:
             # The colour or white changes once, by the lamp's own crossfade; brightness then steps.
             await self._paced_send(protocol.kelvin(colour[1]) if colour[0] == "kelvin" else protocol.color(colour[1]))
@@ -452,7 +489,7 @@ class Lamp:
         if s.brightness != want.brightness:
             return protocol.brightness(want.brightness), lambda: setattr(s, "brightness", want.brightness)
         colour = want.colour
-        if colour is not None and s.colour != colour:
+        if colour is not None and s.colour != colour and self.effect is None:  # a colour would end the scene
             packet = protocol.kelvin(colour[1]) if colour[0] == "kelvin" else protocol.color(colour[1])
             return packet, lambda: setattr(s, "colour", colour)
         return None
@@ -496,13 +533,13 @@ class Lamp:
         got = await self._query()
         if gen != self._gen or self.state is None:
             return
-        if got is not None and matches(self.state, got):
+        if got is not None and matches(self.state, got, colour=self.effect is None):
             return
         await asyncio.sleep(max(0.0, t.verify_second - t.verify_first))
         got = await self._query()
         if gen != self._gen or self.state is None:
             return
-        if got is not None and matches(self.state, got):
+        if got is not None and matches(self.state, got, colour=self.effect is None):
             return
         if not self._resent:
             _LOGGER.debug("%s did not reach %s (reported %s); resending", self.ip, self.state, got)
@@ -569,6 +606,7 @@ class Lamp:
 
     def _adopt(self, got: LampState) -> None:
         self._end_stream()
+        self.effect = None
         self._sent = _Sent(got.on, got.brightness, got.colour)
         if got != self.state:
             self.state = got
@@ -595,7 +633,7 @@ class Lamp:
                     _LOGGER.debug("%s changed outside Home Assistant during a stream: %s", self.ip, got)
                     self._adopt(got)
                 continue
-            if self.state is None or not matches(self.state, got):
+            if self.state is None or not matches(self.state, got, colour=self.effect is None):
                 if self.state is not None:
                     _LOGGER.debug("%s changed outside Home Assistant: %s -> %s", self.ip, self.state, got)
                 self._adopt(got)
@@ -609,6 +647,8 @@ class Lamp:
             "reported": self.reported.__dict__ if self.reported else None,
             "sent": self._sent.__dict__,
             "streaming": self.streaming,
+            "effect": self.effect,
+            "scenes": len(self.scenes),
             "info": self.info,
             "misses": self._misses,
         }

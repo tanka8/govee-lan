@@ -44,8 +44,27 @@ def test_prefix_rules():
     assert scenes.apply_rules(scenes.rules_for("H6022"), bytes([0x00, 0x07])) == bytes([0x04, 0x07])
 
 
+def test_parse_catalog_keeps_playable_scenes_and_drops_junk():
+    catalog = {"status": 200, "data": {"categories": [
+        {"categoryName": "Natural", "scenes": [
+            {"sceneName": "Forest", "lightEffects": [{"scenceParam": "AQI=", "sceneCode": 212}]},
+            {"sceneName": "Rainbow", "lightEffects": [{"scenceParam": "", "sceneCode": 22}]},  # built-in: code only
+            {"sceneName": "Broken", "lightEffects": [{"scenceParam": "not base64!", "sceneCode": 5}]},
+            {"sceneName": "No code", "lightEffects": [{"scenceParam": "AQI="}]},
+            {"sceneName": "x" * 100, "lightEffects": [{"scenceParam": "AQI=", "sceneCode": 9}]},
+            {"sceneName": "Forest", "lightEffects": [{"scenceParam": "AwQ=", "sceneCode": 99}]},  # duplicate name
+            "junk",
+        ]},
+        {"categoryName": "Odd", "scenes": "not a list"},
+    ]}}
+    assert scenes.parse_catalog(catalog, "H61E5") == {"Forest": ("AQI=", 212), "Rainbow": ("", 22)}
+    for bad in ({"status": 500}, [], {"status": 200, "data": {}}):
+        with pytest.raises(ValueError):
+            scenes.parse_catalog(bad, "H61E5")
+
+
 def test_bad_input_is_refused():
-    for args in (("H6022", "not base64!", 1), ("H6022", "", 1), ("H6022", "QQ==", 0), ("H6022", "QQ==", 70000)):
+    for args in (("H6022", "not base64!", 1), ("H6022", "QQ==", 0), ("H6022", "QQ==", 70000)):
         with pytest.raises(ValueError):
             scenes.encode(*args)
     with pytest.raises(ValueError):
