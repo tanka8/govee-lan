@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, replace
@@ -57,6 +58,20 @@ class LampState:
         if k > 0:
             return cls(on, level, None, k)
         return cls(on, level, rgb, None)  # type: ignore[arg-type]
+
+
+def kelvin_to_rgb(kelvin: int) -> RGB:
+    """Approximate RGB for a colour temperature (Tanner Helland's fit), for unpainted segments."""
+    t = max(1000, min(40000, kelvin)) / 100
+    if t <= 66:
+        r = 255.0
+        g = 99.4708025861 * math.log(t) - 161.1195681661
+        b = 0.0 if t <= 19 else 138.5177312231 * math.log(t - 10) - 305.0447927307
+    else:
+        r = 329.698727446 * (t - 60) ** -0.1332047592
+        g = 288.1221695283 * (t - 60) ** -0.0755148492
+        b = 255.0
+    return tuple(max(0, min(255, round(v))) for v in (r, g, b))  # type: ignore[return-value]
 
 
 KELVIN_TOLERANCE = 60  # lamps read back e.g. 2702 for 2700
@@ -146,6 +161,8 @@ class Lamp:
         self.streaming = False
         self._snapshot: LampState | None = None
         self._shown: LampState | None = None  # the look a stream is showing now, as rgb at its held brightness
+        # Per-segment colours painted over the stream: (rgb, brightness 0-255) or None (shows the main look).
+        self.segments: list[tuple[RGB, int] | None] = [None] * (self.model.slots or 0) if self.model.stream else []
 
     # ---- lifecycle ----
 
@@ -216,6 +233,8 @@ class Lamp:
             self._sent.colour = None
             self.streaming = False
             self._shown = None
+        if any(self.segments):
+            self.segments = [None] * len(self.segments)  # a main-light command repaints the whole lamp
         changed = new != self.state
         self.state = new
         if changed:
@@ -229,14 +248,64 @@ class Lamp:
             self._sent = _Sent()
         self._wake.set()
 
+    # ---- segments ----
+
+    def fill_colour(self) -> RGB:
+        """What an unpainted segment shows: the main colour, or the nearest RGB to its white."""
+        s = self.state
+        if s is not None and s.rgb is not None and not s.kelvin:
+            return s.rgb
+        return kelvin_to_rgb(s.kelvin if s is not None and s.kelvin else 2700)
+
+    def set_segment(self, index: int, value: tuple[RGB, int] | None) -> None:
+        """Paint one segment: (rgb, brightness 0-255), or None for dark. Uses stream mode."""
+        if not self.segments or not 0 <= index < len(self.segments):
+            return
+        main = self.state or LampState(False, 100, None, None)
+        segments = list(self.segments)
+        segments[index] = value if value is not None else ((0, 0, 0), 0)
+        self._begin(replace(main, on=True), keep_streaming=True)
+        self.segments = segments
+        self._notify()
+        self._fade_task = self._create_task(self._paint(self._gen), f"govee_lan paint {self.ip}")
+
+    def segment_frame(self) -> list[tuple[float, float, float]]:
+        fill = self.fill_colour()
+        out = []
+        for seg in self.segments:
+            if seg is None:
+                out.append(tuple(float(v) for v in fill))
+            else:
+                rgb, level = seg
+                out.append(tuple(v * level / 255 for v in rgb))
+        return out  # type: ignore[return-value]
+
+    async def _paint(self, gen: int) -> None:
+        if self._sent.on is not True or self._sent.brightness != self.state.brightness:  # type: ignore[union-attr]
+            await self._paced_send(protocol.brightness(self.state.brightness))  # type: ignore[union-attr]
+            self._sent.on, self._sent.brightness = True, self.state.brightness  # type: ignore[union-attr]
+        if not self.streaming:
+            await self._paced_send(protocol.razer(protocol.ARM))
+            self.streaming = True
+            self._snapshot = replace(self.reported, on=True, brightness=self.state.brightness) if self.reported else None  # type: ignore[union-attr]
+            await asyncio.sleep(self.timing.gap)
+        frame = self.segment_frame()
+        for i in range(2):
+            if gen != self._gen:
+                return
+            self._send_frame(frame)
+            await asyncio.sleep(0.05)
+
     # ---- fades ----
 
-    def _frame(self, rgb: tuple[float, float, float]) -> None:
-        slots = self.model.slots or 1
+    def _send_frame(self, colours: list[tuple[float, float, float]]) -> None:
         try:
-            self._send_raw(self.ip, protocol.razer(protocol.razer_frame([rgb] * slots)))
+            self._send_raw(self.ip, protocol.razer(protocol.razer_frame(colours)))
         except (OSError, ConnectionError, ValueError) as err:
             _LOGGER.debug("Frame to %s failed: %s", self.ip, err)
+
+    def _frame(self, rgb: tuple[float, float, float]) -> None:
+        self._send_frame([rgb] * (self.model.slots or 1))
 
     async def _run_fade(self, plan: fades.Plan, gen: int) -> None:
         if plan.kind in (fades.STREAM_COLOUR, fades.STREAM_OFF):
