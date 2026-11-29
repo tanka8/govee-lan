@@ -1,0 +1,22 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Govee lamps",
+        "description": "Enter each lamp's IP address, separated by commas. Turn on LAN Control for every lamp in the Govee Home app first. Lamps answer on UDP port 4002 of this Home Assistant, so if they are on another network segment, your firewall must let that through.",
+        "data": {
+          "hosts": "Lamp IP addresses"
+        }
+      }
+    },
+    "error": {
+      "invalid_host": "Use private IPv4 addresses, separated by commas.",
+      "port_in_use": "UDP port 4002 on Home Assistant is already in use, possibly by the built-in Govee lights local integration. Remove that integration and try again.",
+      "no_lamps": "No lamp answered. Check that LAN Control is on and that UDP replies to port 4002 can reach Home Assistant.",
+      "not_found": "These addresses did not answer: {missing}"
+    },
+    "abort": {
+      "single_instance_allowed": "Govee LAN is already set up."
+    }
+  }
+}

@@ -1,0 +1,358 @@
+"""One Govee lamp: the state Home Assistant shows, and the work of making the lamp match it.
+
+The lamp object owns the *intended* state. A command changes it at once and notifies
+listeners once; a sender task then converges the lamp to it, one paced packet at a time,
+and a private verification reads devStatus back. HA never sees intermediate or stale reads.
+Idle polling adopts changes made elsewhere (the Govee app, a button, the lamp's own
+schedule). No Home Assistant imports.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from collections.abc import Callable, Coroutine
+from dataclasses import dataclass, replace
+from typing import Any
+
+from . import protocol
+from .models import Model, clamp_kelvin, model_for
+
+_LOGGER = logging.getLogger(__name__)
+
+RGB = tuple[int, int, int]
+Colour = tuple[str, Any]  # ("rgb", (r, g, b)) or ("kelvin", k)
+TaskFactory = Callable[[Coroutine[Any, Any, None], str], asyncio.Task]
+
+
+@dataclass(frozen=True)
+class LampState:
+    on: bool
+    brightness: int  # 1-100
+    rgb: RGB | None = None  # set in colour mode
+    kelvin: int | None = None  # set in white mode
+
+    @property
+    def colour(self) -> Colour | None:
+        if self.kelvin:
+            return ("kelvin", self.kelvin)
+        if self.rgb is not None:
+            return ("rgb", self.rgb)
+        return None
+
+    @classmethod
+    def from_status(cls, data: dict) -> LampState | None:
+        """Parse a devStatus reply; None if it is not one."""
+        try:
+            on = int(data["onOff"]) == 1
+            level = max(1, min(100, int(data.get("brightness", 1))))
+            k = int(data.get("colorTemInKelvin") or 0)
+            c = data.get("color") or {}
+            rgb = tuple(max(0, min(255, int(c.get(ch, 0)))) for ch in ("r", "g", "b"))
+        except (KeyError, TypeError, ValueError):
+            return None
+        if k > 0:
+            return cls(on, level, None, k)
+        return cls(on, level, rgb, None)  # type: ignore[arg-type]
+
+
+KELVIN_TOLERANCE = 60  # lamps read back e.g. 2702 for 2700
+RGB_TOLERANCE = 2
+BRIGHTNESS_TOLERANCE = 1
+
+
+def matches(want: LampState, got: LampState) -> bool:
+    if want.on != got.on:
+        return False
+    if not want.on:
+        return True  # an off lamp reports its stored look; nothing else to compare
+    if abs(want.brightness - got.brightness) > BRIGHTNESS_TOLERANCE:
+        return False
+    if want.kelvin:
+        return got.kelvin is not None and abs(want.kelvin - got.kelvin) <= KELVIN_TOLERANCE
+    if want.rgb is not None:
+        return got.kelvin is None and got.rgb is not None and all(
+            abs(a - b) <= RGB_TOLERANCE for a, b in zip(want.rgb, got.rgb)
+        )
+    return True
+
+
+@dataclass
+class Timing:
+    gap: float = 0.25  # between packets to one lamp (back-to-back packets get dropped)
+    verify_first: float = 1.5
+    verify_second: float = 4.0
+    poll_interval: float = 30.0
+    quiet_after_command: float = 3.0  # no idle poll this soon after a command
+    reply_timeout: float = 2.0
+    stale_window: float = 1.0  # after a timeout, a late reply in this window is discarded
+    misses_unavailable: int = 3
+
+
+@dataclass
+class _Sent:
+    """What the lamp was last told. None = unknown."""
+
+    on: bool | None = None
+    brightness: int | None = None
+    colour: Colour | None = None
+
+
+class Lamp:
+    def __init__(
+        self,
+        ip: str,
+        device_id: str,
+        sku: str,
+        send: Callable[[str, bytes], None],
+        timing: Timing | None = None,
+        create_task: TaskFactory | None = None,
+    ) -> None:
+        self.ip = ip
+        self.device_id = device_id
+        self.sku = sku
+        self.model: Model = model_for(sku)
+        self.timing = timing or Timing()
+        self.info: dict = {}  # last scan reply (firmware versions)
+        self.state: LampState | None = None  # intended; what HA shows
+        self.reported: LampState | None = None  # last devStatus
+        self.available = False
+        self._send_raw = send
+        self._create_task = create_task or (lambda coro, name: asyncio.get_running_loop().create_task(coro, name=name))
+        self._listeners: list[Callable[[], None]] = []
+        self._sent = _Sent()
+        self._power_via_turn = False  # a bare turn_on: send `turn 1`, not brightness
+        self._gen = 0
+        self._resent = False
+        self._wake = asyncio.Event()
+        self._send_lock = asyncio.Lock()
+        self._query_lock = asyncio.Lock()
+        self._waiter: asyncio.Future | None = None
+        self._stale_until = 0.0
+        self._last_packet = 0.0
+        self._last_command = float("-inf")
+        self._misses = 0
+        self._tasks: list[asyncio.Task] = []
+        self._verify_task: asyncio.Task | None = None
+
+    # ---- lifecycle ----
+
+    def start(self) -> None:
+        self._tasks = [
+            self._create_task(self._sender(), f"govee_lan sender {self.ip}"),
+            self._create_task(self._poller(), f"govee_lan poller {self.ip}"),
+        ]
+
+    async def stop(self) -> None:
+        tasks = self._tasks + ([self._verify_task] if self._verify_task else [])
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._tasks = []
+        self._verify_task = None
+
+    def add_listener(self, cb: Callable[[], None]) -> Callable[[], None]:
+        self._listeners.append(cb)
+        return lambda: self._listeners.remove(cb)
+
+    def _notify(self) -> None:
+        for cb in list(self._listeners):
+            cb()
+
+    # ---- commands ----
+
+    def turn_on(self, brightness: int | None = None, rgb: RGB | None = None, kelvin: int | None = None) -> None:
+        base = self.state or LampState(False, 100, (255, 255, 255), None)
+        new = replace(base, on=True)
+        if brightness is not None:
+            new = replace(new, brightness=max(1, min(100, int(brightness))))
+        if kelvin is not None:
+            new = replace(new, kelvin=clamp_kelvin(self.model, kelvin), rgb=None)
+        elif rgb is not None:
+            new = replace(new, rgb=tuple(max(0, min(255, int(v))) for v in rgb), kelvin=None)  # type: ignore[arg-type]
+        self._power_via_turn = brightness is None and rgb is None and kelvin is None
+        self._command(new)
+
+    def turn_off(self) -> None:
+        base = self.state or LampState(False, 100, (255, 255, 255), None)
+        self._command(replace(base, on=False))
+
+    def _command(self, new: LampState) -> None:
+        self._gen += 1
+        self._resent = False
+        self._last_command = time.monotonic()
+        self._cancel_verify()
+        changed = new != self.state
+        self.state = new
+        if changed:
+            self._notify()
+        self._wake.set()
+
+    # ---- sending ----
+
+    def _next_packet(self) -> tuple[bytes, Callable[[], None]] | None:
+        """The next packet that brings the lamp closer to the intended state, and how it changes _Sent."""
+        want, s = self.state, self._sent
+        if want is None:
+            return None
+        if not want.on:
+            if s.on is False:
+                return None
+            return protocol.turn(False), lambda: setattr(s, "on", False)
+        if s.on is not True:
+            if self._power_via_turn and s.on is False:
+                return protocol.turn(True), lambda: setattr(s, "on", True)
+            # A brightness command switches the lamp on at the target level; colour follows.
+            def after() -> None:
+                s.on, s.brightness = True, want.brightness
+            return protocol.brightness(want.brightness), after
+        if s.brightness != want.brightness:
+            return protocol.brightness(want.brightness), lambda: setattr(s, "brightness", want.brightness)
+        colour = want.colour
+        if colour is not None and s.colour != colour:
+            packet = protocol.kelvin(colour[1]) if colour[0] == "kelvin" else protocol.color(colour[1])
+            return packet, lambda: setattr(s, "colour", colour)
+        return None
+
+    async def _paced_send(self, payload: bytes) -> None:
+        async with self._send_lock:
+            loop = asyncio.get_running_loop()
+            wait = self._last_packet + self.timing.gap - loop.time()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            try:
+                self._send_raw(self.ip, payload)
+            except (OSError, ConnectionError, ValueError) as err:
+                _LOGGER.debug("Send to %s failed: %s", self.ip, err)
+            self._last_packet = loop.time()
+
+    async def _sender(self) -> None:
+        while True:
+            await self._wake.wait()
+            self._wake.clear()
+            while (step := self._next_packet()) is not None:
+                payload, after = step
+                await self._paced_send(payload)
+                after()
+            self._start_verify()
+
+    # ---- verification ----
+
+    def _cancel_verify(self) -> None:
+        if self._verify_task is not None and not self._verify_task.done():
+            self._verify_task.cancel()
+        self._verify_task = None
+
+    def _start_verify(self) -> None:
+        self._cancel_verify()
+        self._verify_task = self._create_task(self._verify(self._gen), f"govee_lan verify {self.ip}")
+
+    async def _verify(self, gen: int) -> None:
+        t = self.timing
+        await asyncio.sleep(t.verify_first)
+        got = await self._query()
+        if gen != self._gen or self.state is None:
+            return
+        if got is not None and matches(self.state, got):
+            return
+        await asyncio.sleep(max(0.0, t.verify_second - t.verify_first))
+        got = await self._query()
+        if gen != self._gen or self.state is None:
+            return
+        if got is not None and matches(self.state, got):
+            return
+        if not self._resent:
+            _LOGGER.debug("%s did not reach %s (reported %s); resending", self.ip, self.state, got)
+            self._resent = True
+            self._sent = _Sent()  # unknown: send every attribute again
+            self._wake.set()
+            return
+        if got is not None:
+            _LOGGER.warning("%s reports %s after a resend of %s; showing what the lamp reports", self.ip, got, self.state)
+            self._adopt(got)
+
+    # ---- status ----
+
+    async def _query(self) -> LampState | None:
+        """Send devStatus and wait for the reply. One query at a time per lamp."""
+        async with self._query_lock:
+            loop = asyncio.get_running_loop()
+            self._waiter = loop.create_future()
+            await self._paced_send(protocol.dev_status())
+            try:
+                got = await asyncio.wait_for(self._waiter, self.timing.reply_timeout)
+            except asyncio.TimeoutError:
+                got = None
+                self._stale_until = time.monotonic() + self.timing.stale_window
+            finally:
+                self._waiter = None
+        self._mark(got is not None)
+        return got
+
+    def _mark(self, answered: bool) -> None:
+        was = self.available
+        if answered:
+            self._misses = 0
+            self.available = True
+        else:
+            self._misses += 1
+            if self._misses >= self.timing.misses_unavailable:
+                self.available = False
+        if was != self.available:
+            self._notify()
+
+    def handle_status(self, data: dict) -> None:
+        got = LampState.from_status(data)
+        if got is None or time.monotonic() < self._stale_until:
+            return  # malformed, or probably the late answer to a query that already timed out
+        self.reported = got
+        if self._waiter is not None and not self._waiter.done():
+            self._waiter.set_result(got)
+        # A reply with no waiter (late, or unsolicited) is not trusted for state.
+
+    def handle_scan(self, data: dict) -> None:
+        self.info = {k: v for k, v in data.items() if k in ("sku", "bleVersionHard", "bleVersionSoft", "wifiVersionHard", "wifiVersionSoft")}
+        device = data.get("device")
+        if device and device != self.device_id:
+            _LOGGER.warning("%s now answers as device %s, configured as %s", self.ip, device, self.device_id)
+
+    def _busy(self) -> bool:
+        verifying = self._verify_task is not None and not self._verify_task.done()
+        recent = time.monotonic() - self._last_command < self.timing.quiet_after_command
+        return self._wake.is_set() or verifying or recent
+
+    def _adopt(self, got: LampState) -> None:
+        self._sent = _Sent(got.on, got.brightness, got.colour)
+        if got != self.state:
+            self.state = got
+            self._notify()
+
+    async def _poller(self) -> None:
+        first = True
+        while True:
+            if not first:
+                await asyncio.sleep(self.timing.poll_interval)
+            first = False
+            if self._busy():
+                continue
+            gen = self._gen
+            got = await self._query()
+            if got is None or gen != self._gen or self._busy():
+                continue
+            if self.state is None or not matches(self.state, got):
+                if self.state is not None:
+                    _LOGGER.debug("%s changed outside Home Assistant: %s -> %s", self.ip, self.state, got)
+                self._adopt(got)
+
+    def diagnostics(self) -> dict:
+        return {
+            "sku": self.sku,
+            "model": self.model.name,
+            "available": self.available,
+            "state": self.state.__dict__ if self.state else None,
+            "reported": self.reported.__dict__ if self.reported else None,
+            "sent": self._sent.__dict__,
+            "info": self.info,
+            "misses": self._misses,
+        }
