@@ -31,8 +31,21 @@ Seen on real lamps (2026-11-29, by eye):
 | H6022 Table Lamp 2 | 15 | A single frame holds with no live stream. RGB values scale the output: a fade from black starts far dimmer than the lamp's 1% brightness. At a 1% brightness setting a fade steps visibly (few output levels there); at 20% it is much smoother; a colour crossfade is smooth. A blend byte of 01 looked the same as 00. A plain `colorwc` of the same colour hands over with no visible change. |
 | R1630 Lantern Floor Lamp S | 4 (unconfirmed) | Not on Govee's own razer list, but works. Fade to black smooth, then `turn 0` with no flash. |
 | H61E5 COB Strip Light Pro | 12 | Fade to black steps near the end; `turn 0` afterwards with no flash. |
-| H60B0 Uplighter Floor Lamp | 8 (unconfirmed) | Not tested yet. |
+| H60B0 Uplighter Floor Lamp | 8 | The side ring and the ripple follow the stream (8 slots gave two clean halves); the bottom white downlight does not. |
 
 - While streaming, `devStatus` still reports the look from before the stream.
 - Whites made from RGB look noticeably different from a lamp's white LEDs, so white looks should use `colorwc` with
   `colorTemInKelvin`.
+
+Seen on the Lantern on 2026-11-29 (by eye), which decided the integration's defaults:
+
+- **Entering stream mode shows a short black blink**, with the first frame sent 0.25 s after the arm packet, straight
+  after it, at 15 ms intervals, or with frames sent before the arm packet. Once streaming, fades are smooth.
+- Changing the lamp's brightness setting during a stream together with a frame scaled for the new setting, then a
+  plain `colorwc` of the same colour, ends a streamed dim (or starts a brighter one) with nothing visible.
+- Stream mode set while the lamp is off does not survive `turn 1`: the lamp comes on in its normal look.
+- Switching on from off: `brightness` first shows the stored look (for example white) and then fades to the colour;
+  `colorwc` first goes straight into the colour. A colour change to an already-on lamp crossfades by itself.
+- Stepped brightness (1% per command, at least 1 s apart, shaped by perceived lightness) faded amber 50% to off over
+  10 s and warm white 60% to 10% over 20 s smoothly. The lamp's own off is instant, so a fade to off ends at 1% first.
+- Painting segments on a lamp that is off shows its stored white briefly before stream mode takes over.
