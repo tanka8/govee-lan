@@ -28,6 +28,18 @@ class CloudError(Exception):
     pass
 
 
+async def read_capped(resp: Any, limit: int) -> bytes:
+    """The whole body, or ValueError past `limit` bytes. (`content.read(n)` may return one chunk.)"""
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in resp.content.iter_chunked(65536):
+        total += len(chunk)
+        if total > limit:
+            raise ValueError("response too large")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 class AuthError(CloudError):
     pass
 
@@ -45,14 +57,14 @@ class Cloud:
         try:
             async with asyncio.timeout(TIMEOUT):
                 async with self._session.request(method, BASE + path, json=body, headers=headers) as resp:
-                    raw = await resp.content.read(MAX_RESPONSE + 1)
                     status = resp.status
-        except (OSError, TimeoutError) as err:
+                    raw = await read_capped(resp, MAX_RESPONSE)
+        except ValueError as err:
+            raise CloudError(f"{path}: response too large") from err
+        except (OSError, TimeoutError) as err:  # aiohttp's ClientError is an OSError
             raise CloudError(f"{path}: {type(err).__name__}") from err
         if status in (401, 403):
             raise AuthError("Govee rejected the API key")
-        if len(raw) > MAX_RESPONSE:
-            raise CloudError(f"{path}: response too large")
         try:
             data = json.loads(raw)
         except ValueError as err:

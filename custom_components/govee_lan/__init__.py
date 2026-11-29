@@ -22,7 +22,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .const import CONF_API_KEY, CONF_LAMPS, DOMAIN
 from .core import scenes
-from .core.cloud import AuthError, Cloud, CloudError
+from .core.cloud import AuthError, Cloud, CloudError, read_capped
 from .core.hub import Hub
 
 _LOGGER = logging.getLogger(__name__)
@@ -127,15 +127,15 @@ async def _load_scenes(hass: HomeAssistant, hub: Hub) -> None:
                 async with asyncio.timeout(20):
                     async with session.get(scenes.CATALOG_URL, params={"sku": sku}, headers=scenes.CATALOG_HEADERS) as resp:
                         resp.raise_for_status()
-                        raw = await resp.content.read(scenes.MAX_CATALOG_BYTES + 1)
-                if len(raw) > scenes.MAX_CATALOG_BYTES:
-                    raise ValueError("library too large")
+                        raw = await read_capped(resp, scenes.MAX_CATALOG_BYTES)
                 parsed = scenes.parse_catalog(json.loads(raw), sku)
                 entry = {"fetched": time.time(), "scenes": {k: [p, c] for k, (p, c) in parsed.items()}}
                 cached[sku] = entry
                 changed = True
+                _LOGGER.debug("Scene library for %s: %d scenes", sku, len(parsed))
             except (aiohttp.ClientError, TimeoutError, ValueError) as err:
-                _LOGGER.info("Scene library for %s unavailable (%s); keeping the cached one", sku, err)
+                log = _LOGGER.warning if entry is None else _LOGGER.debug
+                log("Scene library for %s unavailable (%s)%s", sku, err, "" if entry is None else "; keeping the cached one")
         if entry is None:
             continue
         try:

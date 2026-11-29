@@ -62,8 +62,9 @@ class FakeResp:
         self._body = json.dumps(body).encode() if not isinstance(body, bytes) else body
         self.content = self
 
-    async def read(self, n):
-        return self._body[:n]
+    async def iter_chunked(self, n):
+        for i in range(0, len(self._body), 7):  # small chunks: the reader must join them
+            yield self._body[i:i + 7]
 
     async def __aenter__(self):
         return self
@@ -129,3 +130,11 @@ def test_cloud_errors():
         run(go([], lambda c: c._request("POST", "device/delete", {})))
     with pytest.raises(ValueError):
         run(go([], lambda c: c.set_toggle("H60B0", "x", "powerSwitch", True)))
+
+
+def test_read_capped_joins_chunks_and_enforces_the_limit():
+    from core.cloud import read_capped
+
+    assert run(read_capped(FakeResp(200, b"x" * 50), 100)) == b"x" * 50
+    with pytest.raises(ValueError):
+        run(read_capped(FakeResp(200, b"x" * 101), 100))
